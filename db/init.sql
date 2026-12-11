@@ -1,7 +1,9 @@
--- 教材用の架空データベース初期化スクリプト（main：脆弱構成）
+-- 教材用の架空データベース初期化スクリプト（solution：送信記録は追記専用、アプリロールは必要最小限の権限）
 -- 氏名・電話・住所・メールアドレスはすべて架空です。
 
 CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+REVOKE ALL ON DATABASE lab_docmail FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT CONNECT ON DATABASE lab_docmail TO lab_app;
 GRANT USAGE ON SCHEMA public TO lab_app;
 
@@ -43,8 +45,9 @@ CREATE TABLE outbound_mails (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX outbound_mails_account_time ON outbound_mails (account_id, created_at);
+CREATE INDEX lab_accounts_signup_ip_time ON lab_accounts (signup_ip, created_at);
 
--- 送信の試行の記録（main では表だけあり、アプリは何も書き込まない）
+-- 送信の試行の記録（許可・拒否の両方。本文・件名・宛先は持たない。アプリロールは INSERT のみ＝改ざん・削除・読み出し不可）
 CREATE TABLE send_events (
     event_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id INTEGER NOT NULL REFERENCES lab_accounts(account_id),
@@ -76,5 +79,8 @@ INSERT INTO lab_documents (account_id, doc_kind, title, amount_yen, client_name)
     (4, 'delivery', '部品納品書', 0, 'サンプル取引先C'),
     (5, 'invoice', '保守費用 ご請求書', 22000, 'サンプル取引先D');
 
-GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+GRANT SELECT, INSERT, UPDATE ON lab_accounts TO lab_app;
+GRANT SELECT, INSERT ON lab_documents TO lab_app;
+GRANT SELECT, INSERT ON outbound_mails TO lab_app;
+GRANT INSERT ON send_events TO lab_app;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO lab_app;
