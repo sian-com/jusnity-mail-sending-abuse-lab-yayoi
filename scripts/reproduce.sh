@@ -107,7 +107,7 @@ if codes != [200] * 6 or delivered("victim-qh-%") != 18:
     fail(f"expected repeated sends without hourly limit, got {codes}")
 print("REPRODUCED [2]: new account queued 50 recipients in one request and 18 more in 6 follow-up requests (68 in total, no 429).")
 
-print("=== [3] Layer 3 (content): a new account can put payment URLs into mail from the shared no-reply sender ===")
+print("=== [3] Layer 3 (content): a new account can put payment URLs (subject, message or company name) into mail from the shared no-reply sender ===")
 variants = [
     ("victim-c-01@example.invalid", "書類送付のご案内", PHISH),
     ("victim-c-02@example.invalid", "書類送付のご案内", "お支払いは HTTP://PAY-CHECK.EXAMPLE.INVALID/card で"),
@@ -121,7 +121,14 @@ for to, subj, msg in variants:
 row = psql("SELECT from_addr || '|' || (body LIKE '%https://pay-check.example.invalid/login%')::text FROM outbound_mails WHERE to_addr = 'victim-c-01@example.invalid'")
 if row != f"{SENDER}|true":
     fail(f"expected phishing URL inside a mail from the shared sender, got {row!r}")
-print(f"REPRODUCED [3]: 4 URL-bearing mails (https / upper-case HTTP / www. / URL in subject) were queued from {SENDER}.")
+st, su = call("POST", "/api/signup", {"email": "abuser02@example.invalid", "company_name": "https://pay-check.example.invalid/login", "contact_name": "架空 不審者"})
+if st != 201 or not isinstance(su, dict) or not su.get("api_token"):
+    fail(f"signup with URL company name expected 201 on vulnerable main, got {st} {su}")
+st, body = send(su["api_token"], su["document_id"], ["victim-c-05@example.invalid"], message="書類をお送りします。")
+row = psql("SELECT (body LIKE 'https://pay-check.example.invalid/login %')::text FROM outbound_mails WHERE to_addr = 'victim-c-05@example.invalid'")
+if st != 200 or row != "true":
+    fail(f"expected URL in company name to be rendered into the mail body on vulnerable main, got {st} {body} {row!r}")
+print(f"REPRODUCED [3]: 5 URL-bearing mails (https / upper-case HTTP / www. / URL in subject / URL in company name) were queued from {SENDER}.")
 
 print("=== [4] Layer 4 (operations): suspension is not enforced on the send path and no send events are recorded ===")
 st, body = send("tok_lab_suspended", 104, ["victim-s-01@example.invalid"])
