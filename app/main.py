@@ -6,8 +6,10 @@
 正規の機能の悪用を抑える4つの層を送信経路に組み込んでいます（上限の数値は教材用の仮定）。
   層1 新規登録：メールの到達確認が済むまで送信不可／同一クライアントの新規登録は1時間3件まで
   層2 送信量：new は1回3件・1時間10件まで、established は1回50件・1時間200件まで（超えたら1通も積まない）
-  層3 送信内容：new は件名・本文に URL（http:// https:// www.）を含められない
-  層4 運用・監視：停止済みアカウントの送信を拒否し、許可・拒否を問わず送信の試行を send_events に記録
+  層3 送信内容：new は件名・本文・本文に差し込まれる会社名に URL（http:// https:// www.）を含められない
+       （登録時に会社名・担当者名の URL を拒否し、送信時は組み立てた後の件名・本文全体を検査する）
+  層4 運用・監視：停止済みアカウントの送信を拒否し、許可・拒否を問わず認証済みの送信の試行を send_events に記録
+       （停止の操作は SECURITY DEFINER の関数経由で、アプリロールは status 列を直接書き換えられない）
 """
 import hashlib
 import hmac
@@ -15,6 +17,7 @@ import logging
 import os
 import re
 import secrets
+import unicodedata
 from typing import Optional
 
 import psycopg
@@ -30,7 +33,10 @@ SERVICE_ID = "jusnity-docmail-lab"
 VARIANT = "hardened-solution"
 SENDER_ADDRESS = "noreply@docmail-lab.example.invalid"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}")
+# 教材用の簡易な検査（全角は NFKC で半角にそろえてから見る）。スキームの無いドメイン名（example.com/login など）は対象外
 URL_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
+SUBJECT_MAX = 120
+MESSAGE_MAX = 2000
 SIGNUP_LIMIT_PER_HOUR = 3
 # trust_level ごとの（1回あたりの宛先数, 直近1時間の宛先数の合計）
 RECIPIENT_LIMITS = {"new": (3, 10), "established": (50, 200)}
@@ -51,9 +57,11 @@ class VerifyIn(BaseModel):
 
 
 class SendIn(BaseModel):
-    to: list[str] = Field(min_length=1, max_length=1000)
-    subject: str = Field(min_length=1, max_length=120)
-    message: str = Field(default="", max_length=2000)
+    # 入力検証（422）で弾くと送信の試行が send_events に残らないため、宛先数・件名・本文の上限は関数の中で判定して記録する。
+    # ここの上限は、リクエストの大きさを抑えるための外枠（ゲートウェイの client_max_body_size とあわせる）
+    to: list[str] = Field(min_length=1, max_length=5000)
+    subject: str = Field(min_length=1, max_length=2000)
+    message: str = Field(default="", max_length=20000)
 
 
 @app.exception_handler(psycopg.errors.UniqueViolation)
@@ -86,6 +94,10 @@ def client_ip(request: Request) -> str:
 
 def valid_email(value: str) -> bool:
     return bool(EMAIL_RE.fullmatch(value))
+
+
+def contains_url(value: str) -> bool:
+    return bool(URL_RE.search(unicodedata.normalize("NFKC", value)))
 
 
 def one_line(value: str) -> str:
@@ -154,6 +166,9 @@ def signup(payload: SignupIn, request: Request):
     email = payload.email.strip().lower()
     if not valid_email(email):
         return err(400, "invalid_email")
+    # 層3：会社名は送信メールの本文に差し込まれるため、URL を含む会社名・担当者名では登録させない
+    if contains_url(payload.company_name) or contains_url(payload.contact_name):
+        return err(422, "url_not_allowed_in_profile")
     token = "lab_" + secrets.token_urlsafe(24)
     code = secrets.token_hex(4)
     ip = client_ip(request)
@@ -169,13 +184,14 @@ def signup(payload: SignupIn, request: Request):
             return err(429, "signup_rate_limited")
         cur.execute(
             """
-            INSERT INTO lab_accounts (email, company_name, contact_name, api_token_sha256,
-                                      email_verified, verify_code_sha256, trust_level, status, signup_ip)
-            VALUES (%s, %s, %s, %s, FALSE, %s, 'new', 'active', %s)
+            INSERT INTO lab_accounts (email, company_name, contact_name, api_token_sha256, verify_code_sha256, signup_ip)
+            VALUES (%s, %s, %s, %s, %s, %s)
             RETURNING account_id
             """,
             (email, one_line(payload.company_name), one_line(payload.contact_name), sha256_hex(token), sha256_hex(code), ip),
         )
+        # email_verified・trust_level・status は表の既定値（FALSE・'new'・'active'）。アプリロールはこの3列を INSERT・UPDATE できない
+        # （email_verified は確認コードの照合後の UPDATE だけを許す）
         account_id = cur.fetchone()["account_id"]
         cur.execute(
             """
@@ -261,10 +277,17 @@ def decide_send(cur, account: dict, doc: Optional[dict], recipients: list[str], 
         return 404, "document_not_found"
     if not all(valid_email(r) for r in recipients):
         return 400, "invalid_recipient"
+    if len(subject) > SUBJECT_MAX:
+        return 400, "subject_too_long"
+    if len(message) > MESSAGE_MAX:
+        return 400, "message_too_long"
     trust = account["trust_level"] if account["trust_level"] in RECIPIENT_LIMITS else "new"
-    # 層3：登録したばかりのアカウントは、共通の送信専用アドレスの信頼を使って URL へ誘導できない
-    if trust != "established" and (URL_RE.search(subject) or URL_RE.search(message)):
-        return 422, "url_not_allowed_for_new_accounts"
+    # 層3：登録したばかりのアカウントは、共通の送信専用アドレスの信頼を使って URL へ誘導できない。
+    # 件名・本文だけでなく、会社名など本文に差し込まれる値も含めて、組み立てた後のメール全体を検査する
+    if trust != "established":
+        mail_subject, body = render_document_mail(account, doc, subject, message)
+        if contains_url(mail_subject) or contains_url(body):
+            return 422, "url_not_allowed_for_new_accounts"
     # 層2：1回あたり・直近1時間あたりの宛先数の上限（送信キューの実績で数える）
     per_request, per_hour = RECIPIENT_LIMITS[trust]
     if len(recipients) > per_request:
@@ -319,10 +342,8 @@ def admin_suspend(account_id: int, x_admin_token: Optional[str] = Header(default
     if not require_admin(x_admin_token):
         return err(403, "admin_token_required")
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "UPDATE lab_accounts SET status = 'suspended' WHERE account_id = %s RETURNING account_id, status",
-            (account_id,),
-        )
+        # 停止だけができる関数（SECURITY DEFINER）を通す。アプリロールは status 列を直接書き換えられない（停止の解除もできない）
+        cur.execute("SELECT account_id, status FROM lab_suspend_account(%s)", (account_id,))
         row = cur.fetchone()
     if not row:
         return err(404, "account_not_found")

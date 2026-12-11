@@ -1,4 +1,4 @@
--- 教材用の架空データベース初期化スクリプト（solution：送信記録は追記専用、アプリロールは必要最小限の権限）
+-- 教材用の架空データベース初期化スクリプト（solution：送信記録は追記専用、アプリロールは列単位で必要最小限の権限）
 -- 氏名・電話・住所・メールアドレスはすべて架空です。
 
 CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' NOSUPERUSER NOCREATEDB NOCREATEROLE;
@@ -79,8 +79,26 @@ INSERT INTO lab_documents (account_id, doc_kind, title, amount_yen, client_name)
     (4, 'delivery', '部品納品書', 0, 'サンプル取引先C'),
     (5, 'invoice', '保守費用 ご請求書', 22000, 'サンプル取引先D');
 
-GRANT SELECT, INSERT, UPDATE ON lab_accounts TO lab_app;
+-- 停止の操作（停止にするだけで、解除はできない）。アプリロールは status 列を直接書き換えられず、この関数だけを呼べる
+CREATE FUNCTION lab_suspend_account(p_account_id integer)
+RETURNS TABLE (account_id integer, status text)
+LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    UPDATE lab_accounts AS a SET status = 'suspended'
+    WHERE a.account_id = p_account_id
+    RETURNING a.account_id, a.status;
+$$;
+REVOKE ALL ON FUNCTION lab_suspend_account(integer) FROM PUBLIC;
+
+-- アプリロールの権限は列単位で必要最小限にする
+--   lab_accounts：phone・address は読めない。INSERT は登録で入れる列だけ（email_verified・trust_level・status は既定値に任せる）。
+--                 UPDATE は確認コードの照合で使う2列だけ（trust_level・status・api_token_sha256・email は書き換えられない）
+--   send_events ：INSERT のみ（読み出し・改ざん・削除は不可）
+GRANT SELECT (account_id, email, company_name, contact_name, api_token_sha256, email_verified,
+              verify_code_sha256, trust_level, status, signup_ip, created_at) ON lab_accounts TO lab_app;
+GRANT INSERT (email, company_name, contact_name, api_token_sha256, verify_code_sha256, signup_ip) ON lab_accounts TO lab_app;
+GRANT UPDATE (email_verified, verify_code_sha256) ON lab_accounts TO lab_app;
 GRANT SELECT, INSERT ON lab_documents TO lab_app;
 GRANT SELECT, INSERT ON outbound_mails TO lab_app;
 GRANT INSERT ON send_events TO lab_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+GRANT EXECUTE ON FUNCTION lab_suspend_account(integer) TO lab_app;

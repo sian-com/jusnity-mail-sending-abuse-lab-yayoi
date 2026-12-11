@@ -30,7 +30,7 @@ if [[ "$fresh" != "5:0:0" ]]; then
 fi
 
 python3 - "$BASE_URL" <<'PY'
-import json, os, re, subprocess, sys, urllib.error, urllib.request
+import json, os, re, subprocess, sys, threading, urllib.error, urllib.request
 
 BASE = sys.argv[1]
 ADMIN = os.environ["LAB_ADMIN_TOKEN"]
@@ -174,16 +174,34 @@ url_cases = [
     ("mixed-case hTTpS", "書類送付のご案内", f"{BODY_MARKER} hTTpS://pay-check.example.invalid/x"),
     ("www. without scheme", "書類送付のご案内", f"{BODY_MARKER} 詳細は WWW.pay-check.example.invalid をご覧ください"),
     ("URL in subject", "ご確認 https://pay-check.example.invalid/s", f"{BODY_MARKER} 件名をご確認ください"),
+    ("full-width https", "書類送付のご案内", f"{BODY_MARKER} ｈｔｔｐｓ：／／pay-check.example.invalid/fw"),
 ]
 for i, (label, subj, msg) in enumerate(url_cases, start=1):
     expect_send(f"new: {label}", "tok_lab_new_content", 3, 103, [f"victim-c-{i:02d}@example.invalid"], 422,
                 "url_not_allowed_for_new_accounts", f"victim-c-{i:02d}@%", 0, subject=subj, message=msg)
+
+# 会社名は本文の先頭に差し込まれる。登録時に拒否し、送信時も組み立てた後のメール全体で検査する
+for label, company, contact in (
+    ("URL in company name", "https://pay-check.example.invalid/login", "架空 不審者"),
+    ("full-width www. in company name", "ｗｗｗ．pay-check.example.invalid", "架空 不審者"),
+    ("URL in contact name", "サンプル不審商会", "http://pay-check.example.invalid/c"),
+):
+    st, body = call("POST", "/api/signup", {"email": "abuser-url@example.invalid", "company_name": company, "contact_name": contact})
+    if st != 422 or body != {"detail": "url_not_allowed_in_profile"}:
+        fail(f"signup ({label}): expected 422 url_not_allowed_in_profile, got {st} {body}")
+if psql("SELECT count(*) FROM lab_accounts WHERE email = 'abuser-url@example.invalid'") != "0":
+    fail("signup with a URL in the profile must not create an account")
+psql("UPDATE lab_accounts SET company_name = 'https://pay-check.example.invalid/login' WHERE account_id = 3")
+expect_send("new: URL in stored company name (rendered into body)", "tok_lab_new_content", 3, 103, ["victim-c-co@example.invalid"], 422,
+            "url_not_allowed_for_new_accounts", "victim-c-co@%", 0, message="書類をお送りします。")
+psql("UPDATE lab_accounts SET company_name = 'デモ新規工房' WHERE account_id = 3")
+
 expect_send("established: URL allowed", "tok_lab_established", 1, 101, ["partner-c-est-1@example.invalid", "partner-c-est-2@example.invalid"],
             200, "ok", "partner-c-est-%", 2, message="お支払い方法は https://portal.example.invalid/pay をご覧ください")
 row = psql("SELECT from_addr || '|' || (body LIKE '%https://portal.example.invalid/pay%')::text FROM outbound_mails WHERE to_addr = 'partner-c-est-1@example.invalid'")
 if row != f"{SENDER}|true":
     fail(f"established URL mail not rendered as expected: {row!r}")
-print("PASS [3]: 5 URL variants from a new account were rejected with 422 (0 mails); plain message and established account's URL were delivered.")
+print("PASS [3]: 6 URL variants (incl. full-width) and a URL in the stored company name were rejected with 422 (0 mails); a URL in the profile is rejected at signup; plain message and established account's URL were delivered.")
 
 # ---------------------------------------------------------------------------
 print("=== [4] Layer 4 (operations): suspension enforced on the send path; every attempt is recorded without content ===")
@@ -198,6 +216,11 @@ if st != 200 or body != {"account_id": 5, "status": "suspended"}:
     fail(f"admin suspend: expected 200, got {st} {body}")
 expect_send("watch account right after suspension", "tok_lab_watch", 5, 105, ["victim-s-03@example.invalid"], 403, "account_suspended", "victim-s-03@%", 0)
 expect_send("other account's document", "tok_lab_established", 1, 105, ["victim-s-04@example.invalid"], 404, "document_not_found", "victim-s-04@%", 0)
+# 宛先1001件・長すぎる件名も入力検証（422）で素通りさせず、拒否した試行として記録する
+expect_send("established: 1001 recipients", "tok_lab_established", 1, 101,
+            [f"victim-e1001-{i:04d}@example.invalid" for i in range(1001)], 429, "per_request_recipient_limit", "victim-e1001-%", 0)
+expect_send("established: subject over 120 chars", "tok_lab_established", 1, 101, ["victim-s-05@example.invalid"], 400,
+            "subject_too_long", "victim-s-05@%", 0, subject="長" * 121)
 
 raw = psql("SELECT coalesce(json_agg(json_build_array(account_id, doc_id, recipient_count, decision, reason) ORDER BY event_id)::text, '[]') FROM send_events")
 actual = json.loads(raw)
@@ -221,6 +244,16 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("read_events", "SELECT reason FROM send_events LIMIT 1"),
         ("delete_mails", "DELETE FROM outbound_mails"),
         ("update_mails", "UPDATE outbound_mails SET body = 'x'"),
+        ("update_trust_level", "UPDATE lab_accounts SET trust_level = 'established' WHERE account_id = 3"),
+        ("update_status", "UPDATE lab_accounts SET status = 'active' WHERE account_id = 4"),
+        ("update_token", "UPDATE lab_accounts SET api_token_sha256 = repeat('0', 64) WHERE account_id = 3"),
+        ("update_email", "UPDATE lab_accounts SET email = 'x@example.invalid' WHERE account_id = 3"),
+        ("read_phone_address", "SELECT phone, address FROM lab_accounts LIMIT 1"),
+        ("insert_established", "INSERT INTO lab_accounts (email, company_name, contact_name, api_token_sha256, trust_level) "
+                               "VALUES ('p@example.invalid', 'p', 'p', repeat('1', 64), 'established')"),
+        ("insert_verified", "INSERT INTO lab_accounts (email, company_name, contact_name, api_token_sha256, email_verified) "
+                            "VALUES ('q@example.invalid', 'q', 'q', repeat('2', 64), TRUE)"),
+        ("delete_accounts", "DELETE FROM lab_accounts WHERE account_id = 5"),
     ):
         try:
             conn.execute("BEGIN")
@@ -236,10 +269,41 @@ print("DB_PRIVS_OK")
 p = subprocess.run(["docker", "compose", "exec", "-T", "api", "python3", "-c", probe], capture_output=True, text=True)
 if p.returncode != 0 or p.stdout.strip() != "DB_PRIVS_OK":
     fail(f"DB privilege probe failed: rc={p.returncode} out={p.stdout.strip()} err={p.stderr.strip()[-300:]}")
-print(f"PASS [4]: suspended accounts got 403 (seeded and right after admin suspension); all {len(actual)} send attempts matched send_events 1-to-1 with no content; app role cannot read/alter the log (42501).")
+print(f"PASS [4]: suspended accounts got 403 (seeded and right after admin suspension); all {len(actual)} send attempts (incl. 1001 recipients and an over-long subject) matched send_events 1-to-1 with no content; app role cannot read/alter the log nor change trust_level/status/token or read phone/address (42501).")
+
+# ---------------------------------------------------------------------------
+print("=== [5] Concurrency: parallel sends from one new account cannot exceed the hourly limit ===")
+before = int(psql("SELECT count(*) FROM outbound_mails WHERE account_id = 3 AND mail_kind = 'document'"))
+ev_before = int(psql("SELECT count(*) FROM send_events WHERE account_id = 3"))
+if before != 1:
+    fail(f"concurrency: expected account 3 to have exactly 1 queued mail before the test, got {before}")
+results = [None] * 8
+barrier = threading.Barrier(len(results))
+
+
+def worker(i):
+    barrier.wait()
+    results[i] = send("tok_lab_new_content", 103, [f"partner-par-{i}-{j}@example.invalid" for j in range(3)])
+
+
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(results))]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+ok = sum(1 for st, _ in results if st == 200)
+limited = sum(1 for st, b in results if st == 429 and b == {"detail": "hourly_recipient_limit"})
+after = int(psql("SELECT count(*) FROM outbound_mails WHERE account_id = 3 AND mail_kind = 'document'"))
+if ok != 3 or limited != 5 or after != 10:
+    fail(f"concurrency: expected 3 x 200 and 5 x 429 hourly_recipient_limit with exactly 10 queued mails, got ok={ok} limited={limited} queued={after} results={results}")
+ev = psql("SELECT count(*) FILTER (WHERE decision = 'allowed') || ':' || count(*) FILTER (WHERE decision = 'denied') "
+          f"FROM (SELECT decision FROM send_events WHERE account_id = 3 ORDER BY event_id OFFSET {ev_before}) t")
+if ev != "3:5":
+    fail(f"concurrency: expected 3 allowed and 5 denied send_events rows, got {ev}")
+print("PASS [5]: 8 parallel sends (3 recipients each) from a new account: 3 accepted and 5 rejected with 429; the hourly total stayed at 10 and all 8 attempts were recorded.")
 PY
 
-echo "=== [5] Baseline: host port bindings and non-root API process ==="
+echo "=== [6] Baseline: host port bindings, internal-only networks for api/db, and non-root API process ==="
 api_cid="$(docker compose ps -q api)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
@@ -265,12 +329,24 @@ binding = published.get("8080/tcp") or []
 if set(published) != {"8080/tcp"} or len(binding) != 1 or binding[0].get("HostIp") != "127.0.0.1" or binding[0].get("HostPort") != port:
     print(f"FAIL: gateway must publish only 127.0.0.1:{port}: {gw}", file=sys.stderr)
     sys.exit(1)
+
+# api と db は internal ネットワークだけにつながり、外部へ通信できないこと
+for name, cid in (("api", api_cid), ("db", db_cid)):
+    nets = json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)) or {}
+    if not nets:
+        print(f"FAIL: {name} has no networks", file=sys.stderr)
+        sys.exit(1)
+    for net in nets:
+        internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", net], text=True).strip()
+        if internal != "true":
+            print(f"FAIL: {name} is attached to non-internal network {net!r} (egress possible)", file=sys.stderr)
+            sys.exit(1)
 PY
 pid1_uid="$(docker compose exec -T api python3 -c 'st=open("/proc/1/status").read(); print([l.split()[1] for l in st.splitlines() if l.startswith("Uid:")][0])')"
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then
   echo "FAIL: api PID 1 is running as root (uid=${pid1_uid})" >&2
   exit 1
 fi
-echo "PASS [5]: only the gateway is published on 127.0.0.1:${PORT}; api runs as uid ${pid1_uid}."
+echo "PASS [6]: only the gateway is published on 127.0.0.1:${PORT}; api and db are on internal networks only; api runs as uid ${pid1_uid}."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
